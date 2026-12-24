@@ -120,12 +120,17 @@ def cmd_collect() -> None:
         file_id: Optional[str] = None
         ext = ""
 
+        file_size = 0
         if msg.get("photo"):
-            file_id = msg["photo"][-1]["file_id"]
+            photo_obj = msg["photo"][-1]
+            file_id = photo_obj["file_id"]
+            file_size = photo_obj.get("file_size", 0)
             media_type = "IMAGE"
             ext = ".jpg"
         elif msg.get("video"):
-            file_id = msg["video"]["file_id"]
+            video_obj = msg["video"]
+            file_id = video_obj["file_id"]
+            file_size = video_obj.get("file_size", 0)
             media_type = "REELS"
             ext = ".mp4"
         else:
@@ -139,13 +144,35 @@ def cmd_collect() -> None:
                 )
             continue
 
+        if file_size and file_size > 20 * 1024 * 1024:
+            mb = file_size / (1024 * 1024)
+            print(f"Skipping oversized file ({mb:.1f} MB) on update_id={update_id}")
+            if chat_id:
+                send_telegram_message(
+                    bot_token,
+                    chat_id,
+                    f"File terlalu besar ({mb:.1f} MB). Batas maksimal Bot Telegram adalah 20 MB. Kompres dulu di bawah 20 MB lalu kirim ulang ya!",
+                )
+            continue
+
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         base_name = f"{ts}_{update_id}"
         media_filename = f"{base_name}{ext}"
         media_path = QUEUE_DIR / media_filename
         meta_path = QUEUE_DIR / f"{base_name}.json"
 
-        download_telegram_file(bot_token, file_id, media_path)
+        try:
+            download_telegram_file(bot_token, file_id, media_path)
+        except requests.HTTPError as exc:
+            media_path.unlink(missing_ok=True)
+            print(f"Skipping failed Telegram download on update_id={update_id}: {exc}")
+            if chat_id:
+                send_telegram_message(
+                    bot_token,
+                    chat_id,
+                    "Gagal mengunduh file dari Telegram (kemungkinan ukuran file melebihi batas 20 MB Bot Telegram). Coba kompres di bawah 20 MB lalu kirim ulang ya!",
+                )
+            continue
 
         meta = {
             "update_id": update_id,
