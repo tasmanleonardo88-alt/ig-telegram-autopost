@@ -20,6 +20,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Ensure ffmpeg is installed
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+          fi
+
       - name: Install dependencies
         run: pip install -r requirements.txt
 
@@ -27,6 +33,8 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ALLOWED_USER_ID: ${{ secrets.TELEGRAM_ALLOWED_USER_ID }}
+          CONTACT_NAME: ${{ secrets.CONTACT_NAME }}
+          CONTACT_PHONE: ${{ secrets.CONTACT_PHONE }}
         run: python src/main.py collect
 
       - name: Commit queued media
