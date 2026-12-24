@@ -1,4 +1,4 @@
-﻿import argparse
+import argparse
 import json
 import os
 import re
@@ -130,11 +130,11 @@ def cmd_collect() -> None:
             ext = ".mp4"
         else:
             if chat_id:
-                id_hint = f"\nTelegram User ID kamu: {from_id}" if allowed_user_id is None else ""
+                id_hint = f"\nTelegram User ID kamu: `{from_id}`" if allowed_user_id is None else ""
                 send_telegram_message(
                     bot_token,
                     chat_id,
-                    "Kirimkan foto atau video (bisa sekalian tulis caption-nya) untuk dimasukkan ke antrean upload Instagram."
+                    "Kirimkan **foto** atau **video** (bisa sekalian tulis caption-nya) untuk dimasukkan ke antrean upload Instagram."
                     + id_hint,
                 )
             continue
@@ -202,7 +202,7 @@ def publish_to_instagram(
     media_type: str,
     caption: str,
 ) -> str:
-        create_url = f"{GRAPH_BASE_URL}/{ig_user_id}/media"
+    create_url = f"{GRAPH_BASE_URL}/{ig_user_id}/media"
     lower_caption = caption.lower()
     is_story = "#story" in lower_caption
     is_posting = "#posting" in lower_caption
@@ -246,17 +246,11 @@ def publish_to_instagram(
     return pub_resp.json()["id"]
 
 
-def cmd_publish() -> None:
+def cmd_publish(publish_all: bool = False) -> None:
     items = list_queue_items()
     if not items:
         print("Queue is empty. Nothing to publish today.")
         return
-
-    meta_path = items[0]
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    media_path = QUEUE_DIR / meta["filename"]
-    if not media_path.exists():
-        raise FileNotFoundError(f"Queued media file missing: {media_path}")
 
     ig_user_id = os.environ.get("IG_USER_ID", "").strip()
     ig_access_token = os.environ.get("IG_ACCESS_TOKEN", "").strip()
@@ -271,47 +265,58 @@ def cmd_publish() -> None:
             raise RuntimeError("Either MEDIA_BASE_URL or GITHUB_REPOSITORY must be set.")
         base_url = f"https://raw.githubusercontent.com/{repo}/{branch}/queue"
 
-    media_url = f"{base_url}/{meta['filename']}"
-    print(f"Publishing {meta['filename']} ({meta['media_type']}) from {media_url}")
-
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = meta.get("chat_id")
+    targets = items if publish_all else [items[0]]
 
-    try:
-        post_id = publish_to_instagram(
-            ig_user_id=ig_user_id,
-            ig_access_token=ig_access_token,
-            media_url=media_url,
-            media_type=meta["media_type"],
-            caption=meta.get("caption", ""),
-        )
-    except Exception as exc:
+    for idx, meta_path in enumerate(targets):
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        media_path = QUEUE_DIR / meta["filename"]
+        if not media_path.exists():
+            raise FileNotFoundError(f"Queued media file missing: {media_path}")
+
+        media_url = f"{base_url}/{meta['filename']}"
+        print(f"Publishing [{idx + 1}/{len(targets)}] {meta['filename']} ({meta['media_type']}) from {media_url}")
+        chat_id = meta.get("chat_id")
+
+        try:
+            post_id = publish_to_instagram(
+                ig_user_id=ig_user_id,
+                ig_access_token=ig_access_token,
+                media_url=media_url,
+                media_type=meta["media_type"],
+                caption=meta.get("caption", ""),
+            )
+        except Exception as exc:
+            if bot_token and chat_id:
+                send_telegram_message(bot_token, chat_id, f"Gagal upload ke Instagram:\n{exc}")
+            raise
+
+        media_path.unlink(missing_ok=True)
+        meta_path.unlink(missing_ok=True)
+        print(f"Successfully published to Instagram! Post ID: {post_id}")
+
         if bot_token and chat_id:
-            send_telegram_message(bot_token, chat_id, f"Gagal upload ke Instagram:\n{exc}")
-        raise
+            remaining = len(list_queue_items())
+            send_telegram_message(
+                bot_token,
+                chat_id,
+                f"Berhasil di-upload ke Instagram! (Post ID: {post_id})\nSisa antrean: {remaining}.",
+            )
 
-    media_path.unlink(missing_ok=True)
-    meta_path.unlink(missing_ok=True)
-    print(f"Successfully published to Instagram! Post ID: {post_id}")
-
-    if bot_token and chat_id:
-        remaining = len(list_queue_items())
-        send_telegram_message(
-            bot_token,
-            chat_id,
-            f"Berhasil di-upload ke Instagram! (Post ID: {post_id})\nSisa antrean: {remaining}.",
-        )
+        if idx < len(targets) - 1:
+            time.sleep(10)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Telegram -> Instagram Autopost")
     parser.add_argument("command", choices=["collect", "publish"], help="Action to run")
+    parser.add_argument("--all", action="store_true", help="Publish all queued items in one run")
     args = parser.parse_args()
 
     if args.command == "collect":
         cmd_collect()
     elif args.command == "publish":
-        cmd_publish()
+        cmd_publish(publish_all=args.all)
 
 
 if __name__ == "__main__":
