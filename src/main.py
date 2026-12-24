@@ -209,6 +209,7 @@ def publish_to_instagram(
     if media_type == "REELS":
         payload["media_type"] = "REELS"
         payload["video_url"] = media_url
+        payload["share_to_feed"] = "false"
     else:
         payload["image_url"] = media_url
 
