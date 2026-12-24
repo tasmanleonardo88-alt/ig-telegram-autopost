@@ -1,6 +1,7 @@
 ﻿import argparse
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -201,17 +202,31 @@ def publish_to_instagram(
     media_type: str,
     caption: str,
 ) -> str:
-    create_url = f"{GRAPH_BASE_URL}/{ig_user_id}/media"
+        create_url = f"{GRAPH_BASE_URL}/{ig_user_id}/media"
+    lower_caption = caption.lower()
+    is_story = "#story" in lower_caption
+    is_posting = "#posting" in lower_caption
+    is_reels = "#reels" in lower_caption
+    clean_caption = re.sub(r"(?i)#(posting|reels|story)\b", "", caption).strip()
+
     payload: Dict[str, Any] = {
-        "caption": caption,
         "access_token": ig_access_token,
     }
-    if media_type == "REELS":
+
+    if is_story:
+        payload["media_type"] = "STORIES"
+        if media_type == "REELS":
+            payload["video_url"] = media_url
+        else:
+            payload["image_url"] = media_url
+    elif media_type == "REELS":
         payload["media_type"] = "REELS"
         payload["video_url"] = media_url
-        payload["share_to_feed"] = "false"
+        payload["share_to_feed"] = "true" if (is_posting and not is_reels) else "false"
+        payload["caption"] = clean_caption
     else:
         payload["image_url"] = media_url
+        payload["caption"] = clean_caption
 
     resp = requests.post(create_url, data=payload, timeout=60)
     if not resp.ok:
