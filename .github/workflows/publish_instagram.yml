@@ -2,7 +2,8 @@ name: Publish to Instagram Daily
 
 on:
   schedule:
-    - cron: "0 2 * * *"
+    # Jalan setiap hari jam 08:00 UTC (15:00 WIB)
+    - cron: "0 8 * * *"
   workflow_dispatch:
 
 permissions:
@@ -20,6 +21,12 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Ensure ffmpeg is installed
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+          fi
+
       - name: Install dependencies
         run: pip install -r requirements.txt
 
@@ -27,6 +34,8 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_ALLOWED_USER_ID: ${{ secrets.TELEGRAM_ALLOWED_USER_ID }}
+          CONTACT_NAME: ${{ secrets.CONTACT_NAME }}
+          CONTACT_PHONE: ${{ secrets.CONTACT_PHONE }}
         run: python src/main.py collect
 
       - name: Commit any newly collected media before publishing
@@ -39,12 +48,12 @@ jobs:
             git push
           fi
 
-      - name: Publish oldest queued item to Instagram
+      - name: Publish queued items to Instagram
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           IG_USER_ID: ${{ secrets.IG_USER_ID }}
           IG_ACCESS_TOKEN: ${{ secrets.IG_ACCESS_TOKEN }}
-        run: python src/main.py publish
+        run: python src/main.py publish --all
 
       - name: Remove published item from repository
         run: |
