@@ -1,0 +1,302 @@
+﻿import argparse
+import json
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import requests
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+QUEUE_DIR = ROOT_DIR / "queue"
+STATE_FILE = ROOT_DIR / "state.json"
+GRAPH_API_VERSION = "v21.0"
+GRAPH_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
+
+
+def load_state() -> Dict[str, Any]:
+    if STATE_FILE.exists():
+        try:
+            return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            pass
+    return {"last_update_id": 0}
+
+
+def save_state(state: Dict[str, Any]) -> None:
+    STATE_FILE.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+
+
+def send_telegram_message(bot_token: str, chat_id: int, text: str) -> None:
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    try:
+        requests.post(url, json={"chat_id": chat_id, "text": text}, timeout=15)
+    except requests.RequestException as exc:
+        print(f"Warning: failed to send Telegram reply: {exc}", file=sys.stderr)
+
+
+def download_telegram_file(bot_token: str, file_id: str, dest_path: Path) -> None:
+    resp = requests.get(
+        f"https://api.telegram.org/bot{bot_token}/getFile",
+        params={"file_id": file_id},
+        timeout=30,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    if not data.get("ok"):
+        raise RuntimeError(f"Telegram getFile failed: {data}")
+
+    file_path = data["result"]["file_path"]
+    file_url = f"https://api.telegram.org/file/bot{bot_token}/{file_path}"
+    with requests.get(file_url, stream=True, timeout=60) as r:
+        r.raise_for_status()
+        with dest_path.open("wb") as f:
+            for chunk in r.iter_content(chunk_size=8192):
+                if chunk:
+                    f.write(chunk)
+
+
+def list_queue_items() -> List[Path]:
+    if not QUEUE_DIR.exists():
+        return []
+    return sorted(QUEUE_DIR.glob("*.json"))
+
+
+def cmd_collect() -> None:
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not bot_token:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN is not set.")
+
+    allowed_user_raw = os.environ.get("TELEGRAM_ALLOWED_USER_ID", "").strip()
+    allowed_user_id = int(allowed_user_raw) if allowed_user_raw else None
+
+    QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+    state = load_state()
+    offset = state.get("last_update_id", 0) + 1 if state.get("last_update_id") else None
+
+    params: Dict[str, Any] = {"timeout": 10}
+    if offset is not None:
+        params["offset"] = offset
+
+    resp = requests.get(
+        f"https://api.telegram.org/bot{bot_token}/getUpdates",
+        params=params,
+        timeout=30,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    if not payload.get("ok"):
+        raise RuntimeError(f"Telegram getUpdates failed: {payload}")
+
+    updates = payload.get("result", [])
+    if not updates:
+        print("No new Telegram messages.")
+        return
+
+    saved_count = 0
+    max_update_id = state.get("last_update_id", 0)
+
+    for update in updates:
+        update_id = update["update_id"]
+        if update_id > max_update_id:
+            max_update_id = update_id
+
+        msg = update.get("message") or update.get("channel_post")
+        if not msg:
+            continue
+
+        chat_id = msg.get("chat", {}).get("id")
+        from_id = msg.get("from", {}).get("id", chat_id)
+
+        if allowed_user_id is not None and from_id != allowed_user_id:
+            print(f"Skipping unauthorized user_id={from_id} on update_id={update_id}")
+            continue
+
+        caption = (msg.get("caption") or "").strip()
+        media_type: Optional[str] = None
+        file_id: Optional[str] = None
+        ext = ""
+
+        if msg.get("photo"):
+            file_id = msg["photo"][-1]["file_id"]
+            media_type = "IMAGE"
+            ext = ".jpg"
+        elif msg.get("video"):
+            file_id = msg["video"]["file_id"]
+            media_type = "REELS"
+            ext = ".mp4"
+        else:
+            if chat_id:
+                id_hint = f"\nTelegram User ID kamu: {from_id}" if allowed_user_id is None else ""
+                send_telegram_message(
+                    bot_token,
+                    chat_id,
+                    "Kirimkan foto atau video (bisa sekalian tulis caption-nya) untuk dimasukkan ke antrean upload Instagram."
+                    + id_hint,
+                )
+            continue
+
+        ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        base_name = f"{ts}_{update_id}"
+        media_filename = f"{base_name}{ext}"
+        media_path = QUEUE_DIR / media_filename
+        meta_path = QUEUE_DIR / f"{base_name}.json"
+
+        download_telegram_file(bot_token, file_id, media_path)
+
+        meta = {
+            "update_id": update_id,
+            "chat_id": chat_id,
+            "from_id": from_id,
+            "media_type": media_type,
+            "filename": media_filename,
+            "caption": caption,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        saved_count += 1
+
+        if chat_id:
+            queue_len = len(list_queue_items())
+            id_note = ""
+            if allowed_user_id is None:
+                id_note = f"\n\nTip keamanan: simpan TELEGRAM_ALLOWED_USER_ID={from_id} di GitHub Secrets."
+            send_telegram_message(
+                bot_token,
+                chat_id,
+                f"Konten ({media_type}) masuk antrean! Total antrean sekarang: {queue_len}.{id_note}",
+            )
+
+    state["last_update_id"] = max_update_id
+    save_state(state)
+    print(f"Processed {len(updates)} updates, saved {saved_count} media item(s).")
+
+
+def wait_for_ig_container(ig_access_token: str, container_id: str, timeout_sec: int = 180) -> None:
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        resp = requests.get(
+            f"{GRAPH_BASE_URL}/{container_id}",
+            params={"fields": "status_code,status", "access_token": ig_access_token},
+            timeout=30,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        status_code = data.get("status_code")
+        print(f"IG container {container_id} status: {status_code}")
+        if status_code == "FINISHED":
+            return
+        if status_code in ("ERROR", "EXPIRED"):
+            raise RuntimeError(f"Instagram container failed: {data}")
+        time.sleep(5)
+    raise TimeoutError(f"Timed out waiting for Instagram container {container_id}")
+
+
+def publish_to_instagram(
+    ig_user_id: str,
+    ig_access_token: str,
+    media_url: str,
+    media_type: str,
+    caption: str,
+) -> str:
+    create_url = f"{GRAPH_BASE_URL}/{ig_user_id}/media"
+    payload: Dict[str, Any] = {
+        "caption": caption,
+        "access_token": ig_access_token,
+    }
+    if media_type == "REELS":
+        payload["media_type"] = "REELS"
+        payload["video_url"] = media_url
+    else:
+        payload["image_url"] = media_url
+
+    resp = requests.post(create_url, data=payload, timeout=60)
+    if not resp.ok:
+        raise RuntimeError(f"IG media container creation failed ({resp.status_code}): {resp.text}")
+    container_id = resp.json()["id"]
+
+    wait_for_ig_container(ig_access_token, container_id)
+
+    publish_url = f"{GRAPH_BASE_URL}/{ig_user_id}/media_publish"
+    pub_resp = requests.post(
+        publish_url,
+        data={"creation_id": container_id, "access_token": ig_access_token},
+        timeout=60,
+    )
+    if not pub_resp.ok:
+        raise RuntimeError(f"IG media_publish failed ({pub_resp.status_code}): {pub_resp.text}")
+    return pub_resp.json()["id"]
+
+
+def cmd_publish() -> None:
+    items = list_queue_items()
+    if not items:
+        print("Queue is empty. Nothing to publish today.")
+        return
+
+    meta_path = items[0]
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    media_path = QUEUE_DIR / meta["filename"]
+    if not media_path.exists():
+        raise FileNotFoundError(f"Queued media file missing: {media_path}")
+
+    ig_user_id = os.environ.get("IG_USER_ID", "").strip()
+    ig_access_token = os.environ.get("IG_ACCESS_TOKEN", "").strip()
+    if not ig_user_id or not ig_access_token:
+        raise RuntimeError("IG_USER_ID and IG_ACCESS_TOKEN must be set.")
+
+    base_url = os.environ.get("MEDIA_BASE_URL", "").strip().rstrip("/")
+    if not base_url:
+        repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+        branch = os.environ.get("GITHUB_REF_NAME", "main").strip() or "main"
+        if not repo:
+            raise RuntimeError("Either MEDIA_BASE_URL or GITHUB_REPOSITORY must be set.")
+        base_url = f"https://raw.githubusercontent.com/{repo}/{branch}/queue"
+
+    media_url = f"{base_url}/{meta['filename']}"
+    print(f"Publishing {meta['filename']} ({meta['media_type']}) from {media_url}")
+
+    bot_token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = meta.get("chat_id")
+
+    try:
+        post_id = publish_to_instagram(
+            ig_user_id=ig_user_id,
+            ig_access_token=ig_access_token,
+            media_url=media_url,
+            media_type=meta["media_type"],
+            caption=meta.get("caption", ""),
+        )
+    except Exception as exc:
+        if bot_token and chat_id:
+            send_telegram_message(bot_token, chat_id, f"Gagal upload ke Instagram:\n{exc}")
+        raise
+
+    media_path.unlink(missing_ok=True)
+    meta_path.unlink(missing_ok=True)
+    print(f"Successfully published to Instagram! Post ID: {post_id}")
+
+    if bot_token and chat_id:
+        remaining = len(list_queue_items())
+        send_telegram_message(
+            bot_token,
+            chat_id,
+            f"Berhasil di-upload ke Instagram! (Post ID: {post_id})\nSisa antrean: {remaining}.",
+        )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Telegram -> Instagram Autopost")
+    parser.add_argument("command", choices=["collect", "publish"], help="Action to run")
+    args = parser.parse_args()
+
+    if args.command == "collect":
+        cmd_collect()
+    elif args.command == "publish":
+        cmd_publish()
+
+
+if __name__ == "__main__":
+    main()
