@@ -2,6 +2,8 @@ import argparse
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
@@ -9,12 +11,18 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import requests
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont, ImageOps
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 QUEUE_DIR = ROOT_DIR / "queue"
 STATE_FILE = ROOT_DIR / "state.json"
 GRAPH_API_VERSION = "v21.0"
 GRAPH_BASE_URL = f"https://graph.facebook.com/{GRAPH_API_VERSION}"
+
+FONT_CANDIDATES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+]
 
 
 def load_state() -> Dict[str, Any]:
@@ -57,6 +65,147 @@ def download_telegram_file(bot_token: str, file_id: str, dest_path: Path) -> Non
             for chunk in r.iter_content(chunk_size=8192):
                 if chunk:
                     f.write(chunk)
+
+
+def get_contact_text(caption: str) -> str:
+    if "#ori" in caption.lower():
+        return ""
+    name = os.environ.get("CONTACT_NAME", "").strip()
+    phone = os.environ.get("CONTACT_PHONE", "").strip()
+    parts = [p for p in [name, phone] if p]
+    return "  •  ".join(parts)
+
+
+def find_font(size: int) -> ImageFont.ImageFont:
+    for font_path in FONT_CANDIDATES:
+        if Path(font_path).exists():
+            try:
+                return ImageFont.truetype(font_path, size)
+            except OSError:
+                pass
+    return ImageFont.load_default()
+
+
+def process_image(image_path: Path, is_story: bool, contact_text: str) -> None:
+    if not is_story and not contact_text:
+        return
+
+    with Image.open(image_path) as raw_img:
+        img = ImageOps.exif_transpose(raw_img).convert("RGB")
+
+    if is_story:
+        target_w, target_h = 1080, 1920
+        bg = ImageOps.fit(img, (target_w, target_h), method=Image.Resampling.LANCZOS)
+        bg = bg.filter(ImageFilter.GaussianBlur(radius=30))
+        bg = ImageEnhance.Brightness(bg).enhance(0.55)
+
+        fg = img.copy()
+        fg.thumbnail((target_w, target_h), Image.Resampling.LANCZOS)
+        offset_x = (target_w - fg.width) // 2
+        offset_y = (target_h - fg.height) // 2
+        bg.paste(fg, (offset_x, offset_y))
+        img = bg
+
+    if contact_text:
+        rgba = img.convert("RGBA")
+        overlay = Image.new("RGBA", rgba.size, (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        bar_h = max(68, int(rgba.height * 0.055))
+        y0 = rgba.height - bar_h
+        draw.rectangle([(0, y0), (rgba.width, rgba.height)], fill=(15, 15, 15, 200))
+
+        font_size = max(22, int(bar_h * 0.44))
+        font = find_font(font_size)
+        bbox = draw.textbbox((0, 0), contact_text, font=font)
+        text_w = bbox[2] - bbox[0]
+        text_h = bbox[3] - bbox[1]
+        text_x = max(16, (rgba.width - text_w) // 2)
+        text_y = y0 + (bar_h - text_h) // 2 - bbox[1]
+        draw.text((text_x, text_y), contact_text, fill=(255, 255, 255, 255), font=font)
+
+        img = Image.alpha_composite(rgba, overlay).convert("RGB")
+
+    img.save(image_path, format="JPEG", quality=92)
+
+
+def escape_ffmpeg_text(text: str) -> str:
+    return (
+        text.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+        .replace("%", "\\%")
+    )
+
+
+def process_video(video_path: Path, is_story: bool, contact_text: str) -> None:
+    if not is_story and not contact_text:
+        return
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        print("Warning: ffmpeg not found, skipping video processing.", file=sys.stderr)
+        return
+
+    tmp_out = video_path.with_suffix(".processed.mp4")
+    filters: List[str] = []
+
+    if is_story:
+        filters.append(
+            "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5[bg];"
+            "[0:v]scale=1080:1920:force_original_aspect_ratio=decrease[fg];"
+            "[bg][fg]overlay=(W-w)/2:(H-h)/2[vbase]"
+        )
+        current_label = "[vbase]"
+    else:
+        current_label = "[0:v]"
+
+    if contact_text:
+        safe_text = escape_ffmpeg_text(contact_text)
+        font_opt = ""
+        for fp in FONT_CANDIDATES:
+            if Path(fp).exists():
+                font_opt = f":fontfile={fp}"
+                break
+        filters.append(
+            f"{current_label}drawbox=y=ih-72:color=black@0.75:width=iw:height=72:t=fill,"
+            f"drawtext=text='{safe_text}'{font_opt}:fontcolor=white:fontsize=28:x=(w-text_w)/2:y=h-48[vout]"
+        )
+        map_label = "[vout]"
+    else:
+        map_label = current_label
+
+    filter_complex = ";".join(filters)
+    cmd = [
+        ffmpeg_bin,
+        "-y",
+        "-i",
+        str(video_path),
+        "-filter_complex",
+        filter_complex,
+        "-map",
+        map_label,
+        "-map",
+        "0:a?",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "fast",
+        "-crf",
+        "23",
+        "-c:a",
+        "aac",
+        "-movflags",
+        "+faststart",
+        str(tmp_out),
+    ]
+
+    try:
+        subprocess.run(cmd, check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        tmp_out.replace(video_path)
+    except subprocess.CalledProcessError as exc:
+        tmp_out.unlink(missing_ok=True)
+        print(f"Warning: ffmpeg processing failed, using original video: {exc.stderr.decode(errors='ignore')[-300:]}", file=sys.stderr)
 
 
 def list_queue_items() -> List[Path]:
@@ -139,7 +288,7 @@ def cmd_collect() -> None:
                 send_telegram_message(
                     bot_token,
                     chat_id,
-                    "Kirimkan **foto** atau **video** (bisa sekalian tulis caption-nya) untuk dimasukkan ke antrean upload Instagram."
+                    "Kirimkan **foto** atau **video** (bisa sekalian tulis caption + #posting / #reels / #story) untuk dimasukkan ke antrean upload Instagram."
                     + id_hint,
                 )
             continue
@@ -173,6 +322,13 @@ def cmd_collect() -> None:
                     "Gagal mengunduh file dari Telegram (kemungkinan ukuran file melebihi batas 20 MB Bot Telegram). Coba kompres di bawah 20 MB lalu kirim ulang ya!",
                 )
             continue
+
+        is_story = "#story" in caption.lower()
+        contact_text = get_contact_text(caption)
+        if media_type == "IMAGE":
+            process_image(media_path, is_story=is_story, contact_text=contact_text)
+        else:
+            process_video(media_path, is_story=is_story, contact_text=contact_text)
 
         meta = {
             "update_id": update_id,
@@ -234,7 +390,7 @@ def publish_to_instagram(
     is_story = "#story" in lower_caption
     is_posting = "#posting" in lower_caption
     is_reels = "#reels" in lower_caption
-    clean_caption = re.sub(r"(?i)#(posting|reels|story)\b", "", caption).strip()
+    clean_caption = re.sub(r"(?i)#(posting|reels|story|ori)\b", "", caption).strip()
 
     payload: Dict[str, Any] = {
         "access_token": ig_access_token,
