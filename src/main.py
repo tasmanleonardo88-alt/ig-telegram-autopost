@@ -86,6 +86,19 @@ def find_font(size: int) -> ImageFont.ImageFont:
     return ImageFont.load_default()
 
 
+def pick_strip_colors(img: Image.Image, y0: int) -> tuple:
+    strip = img.crop((0, y0, img.width, img.height)).resize((64, 16))
+    pixels = list(strip.getdata())
+    rs = sorted(p[0] for p in pixels)
+    gs = sorted(p[1] for p in pixels)
+    bs = sorted(p[2] for p in pixels)
+    mid = len(pixels) // 2
+    bg_rgb = (rs[mid], gs[mid], bs[mid])
+    luminance = 0.299 * bg_rgb[0] + 0.587 * bg_rgb[1] + 0.114 * bg_rgb[2]
+    fg_rgb = (20, 20, 20, 255) if luminance > 165 else (255, 255, 255, 255)
+    return bg_rgb + (255,), fg_rgb
+
+
 def process_image(image_path: Path, is_story: bool, contact_text: str) -> None:
     if not is_story and not contact_text:
         return
@@ -93,6 +106,28 @@ def process_image(image_path: Path, is_story: bool, contact_text: str) -> None:
     with Image.open(image_path) as raw_img:
         img = ImageOps.exif_transpose(raw_img).convert("RGB")
 
+    # 1. Timpa bagian bawah gambar asli (menutupi nomor kantor di brosur)
+    if contact_text:
+        rgba = img.convert("RGBA")
+        draw = ImageDraw.Draw(rgba)
+
+        bar_h = max(56, int(rgba.height * 0.085))
+        y0 = rgba.height - bar_h
+        bg_rgba, fg_rgba = pick_strip_colors(img, y0)
+        draw.rectangle([(0, y0), (rgba.width, rgba.height)], fill=bg_rgba)
+
+        font_size = max(22, int(bar_h * 0.48))
+        font = find_font(font_size)
+        bbox = draw.textbbox((0, 0), contact_text, font=font)
+        text_w = bbox[2] - bbox[0]
+        text_h = bbox[3] - bbox[1]
+        text_x = max(16, (rgba.width - text_w) // 2)
+        text_y = y0 + (bar_h - text_h) // 2 - bbox[1]
+        draw.text((text_x, text_y), contact_text, fill=fg_rgba, font=font)
+
+        img = rgba.convert("RGB")
+
+    # 2. Jika #story, jadikan kanvas 9:16 (1080x1920) dengan latar blur agar tidak ter-zoom
     if is_story:
         target_w, target_h = 1080, 1920
         bg = ImageOps.fit(img, (target_w, target_h), method=Image.Resampling.LANCZOS)
@@ -105,26 +140,6 @@ def process_image(image_path: Path, is_story: bool, contact_text: str) -> None:
         offset_y = (target_h - fg.height) // 2
         bg.paste(fg, (offset_x, offset_y))
         img = bg
-
-    if contact_text:
-        rgba = img.convert("RGBA")
-        overlay = Image.new("RGBA", rgba.size, (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
-
-        bar_h = max(68, int(rgba.height * 0.055))
-        y0 = rgba.height - bar_h
-        draw.rectangle([(0, y0), (rgba.width, rgba.height)], fill=(15, 15, 15, 200))
-
-        font_size = max(22, int(bar_h * 0.44))
-        font = find_font(font_size)
-        bbox = draw.textbbox((0, 0), contact_text, font=font)
-        text_w = bbox[2] - bbox[0]
-        text_h = bbox[3] - bbox[1]
-        text_x = max(16, (rgba.width - text_w) // 2)
-        text_y = y0 + (bar_h - text_h) // 2 - bbox[1]
-        draw.text((text_x, text_y), contact_text, fill=(255, 255, 255, 255), font=font)
-
-        img = Image.alpha_composite(rgba, overlay).convert("RGB")
 
     img.save(image_path, format="JPEG", quality=92)
 
@@ -149,17 +164,9 @@ def process_video(video_path: Path, is_story: bool, contact_text: str) -> None:
 
     tmp_out = video_path.with_suffix(".processed.mp4")
     filters: List[str] = []
+    current_label = "[0:v]"
 
-    if is_story:
-        filters.append(
-            "[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5[bg];"
-            "[0:v]scale=1080:1920:force_original_aspect_ratio=decrease[fg];"
-            "[bg][fg]overlay=(W-w)/2:(H-h)/2[vbase]"
-        )
-        current_label = "[vbase]"
-    else:
-        current_label = "[0:v]"
-
+    # 1. Timpa bagian bawah video asli sebelum di-resize ke 9:16
     if contact_text:
         safe_text = escape_ffmpeg_text(contact_text)
         font_opt = ""
@@ -168,8 +175,18 @@ def process_video(video_path: Path, is_story: bool, contact_text: str) -> None:
                 font_opt = f":fontfile={fp}"
                 break
         filters.append(
-            f"{current_label}drawbox=y=ih-72:color=black@0.75:width=iw:height=72:t=fill,"
-            f"drawtext=text='{safe_text}'{font_opt}:fontcolor=white:fontsize=28:x=(w-text_w)/2:y=h-48[vout]"
+            f"{current_label}drawbox=y=ih*0.915:color=black@1.0:width=iw:height=ih*0.085:t=fill,"
+            f"drawtext=text='{safe_text}'{font_opt}:fontcolor=white:fontsize=h*0.04:x=(w-text_w)/2:y=h*0.957-(text_h/2)[vtagged]"
+        )
+        current_label = "[vtagged]"
+
+    # 2. Jika #story, ubah ke 9:16 (1080x1920) dengan latar blur
+    if is_story:
+        filters.append(
+            f"{current_label}split=2[vbg_src][vfg_src];"
+            "[vbg_src]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=20:5[bg];"
+            "[vfg_src]scale=1080:1920:force_original_aspect_ratio=decrease[fg];"
+            "[bg][fg]overlay=(W-w)/2:(H-h)/2[vout]"
         )
         map_label = "[vout]"
     else:
