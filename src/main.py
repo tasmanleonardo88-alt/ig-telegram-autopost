@@ -206,6 +206,12 @@ def process_video(video_path: Path, is_story: bool, contact_text: str) -> None:
         "0:a?",
         "-c:v",
         "libx264",
+        "-pix_fmt",
+        "yuv420p",
+        "-profile:v",
+        "main",
+        "-level",
+        "4.0",
         "-preset",
         "fast",
         "-crf",
@@ -433,18 +439,26 @@ def publish_to_instagram(
         raise RuntimeError(f"IG media container creation failed ({resp.status_code}): {resp.text}")
     container_id = resp.json()["id"]
 
-    wait_for_ig_container(ig_access_token, container_id)
-
-    publish_url = f"{GRAPH_BASE_URL}/{ig_user_id}/media_publish"
-    pub_resp = requests.post(
-        publish_url,
-        data={"creation_id": container_id, "access_token": ig_access_token},
-        timeout=60,
-    )
-    if not pub_resp.ok:
-        raise RuntimeError(f"IG media_publish failed ({pub_resp.status_code}): {pub_resp.text}")
-    return pub_resp.json()["id"]
-
+        wait_for_ig_container(ig_access_token, container_id)
+        time.sleep(5)
+    
+        publish_url = f"{GRAPH_BASE_URL}/{ig_user_id}/media_publish"
+        last_error = ""
+        for attempt in range(1, 4):
+            pub_resp = requests.post(
+                publish_url,
+                data={"creation_id": container_id, "access_token": ig_access_token},
+                timeout=60,
+            )
+            if pub_resp.ok:
+                return pub_resp.json()["id"]
+            last_error = f"IG media_publish failed ({pub_resp.status_code}): {pub_resp.text}"
+            if "2207032" in pub_resp.text and attempt < 3:
+                print(f"Transient 2207032 on media_publish (attempt {attempt}/3), retrying in 10s...")
+                time.sleep(10)
+                continue
+            break
+        raise RuntimeError(last_error)
 
 def cmd_publish(publish_all: bool = False) -> None:
     items = list_queue_items()
