@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ig-autopost-repo
+  cancel-in-progress: false
+
 jobs:
   publish:
     runs-on: ubuntu-latest
@@ -45,6 +49,7 @@ jobs:
           git add queue state.json || true
           if ! git diff --cached --quiet; then
             git commit -m "chore: sync queue before publish"
+            git pull --rebase origin ${{ github.ref_name }}
             git push
           fi
 
@@ -62,5 +67,6 @@ jobs:
           git add queue || true
           if ! git diff --cached --quiet; then
             git commit -m "chore: remove published media from queue"
+            git pull --rebase origin ${{ github.ref_name }}
             git push
           fi
