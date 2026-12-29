@@ -502,9 +502,22 @@ def cmd_publish(publish_all: bool = False) -> None:
                 caption=meta.get("caption", ""),
             )
         except Exception as exc:
-            if bot_token and chat_id:
-                send_telegram_message(bot_token, chat_id, f"Gagal upload ke Instagram:\n{exc}")
-            raise
+             err_msg = str(exc)
+             is_auth_error = '"code":190' in err_msg or "Error validating access token" in err_msg or "Session has expired" in err_msg
+             if is_auth_error:
+                 if bot_token and chat_id:
+                     send_telegram_message(bot_token, chat_id, f"Token Instagram kadaluarsa/tidak valid, silakan perbarui IG_ACCESS_TOKEN:\n{err_msg}")
+                 raise
+             media_path.unlink(missing_ok=True)
+             meta_path.unlink(missing_ok=True)
+             print(f"Skipping failed item {meta['filename']}: {err_msg}", file=sys.stderr)
+             if bot_token and chat_id:
+                 send_telegram_message(
+                     bot_token,
+                     chat_id,
+                     f"Gagal upload {meta['filename']} ke Instagram (otomatis dilewati agar antrean berikutnya tetap jalan):\n{err_msg}",
+                 )
+             continue
 
         media_path.unlink(missing_ok=True)
         meta_path.unlink(missing_ok=True)
